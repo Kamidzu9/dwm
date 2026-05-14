@@ -21,15 +21,19 @@
  * To understand everything else, start reading main().
  */
 #include <errno.h>
+#include <dirent.h>
+#include <limits.h>
 #include <locale.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <X11/cursorfont.h>
 #include <X11/keysym.h>
 #include <X11/Xatom.h>
@@ -187,6 +191,7 @@ static Client *nexttiled(Client *c);
 static void pop(Client *c);
 static void propertynotify(XEvent *e);
 static void quit(const Arg *arg);
+static int readbatterycapacity(void);
 static Monitor *recttomon(int x, int y, int w, int h);
 static void resize(Client *c, int x, int y, int w, int h, int interact);
 static void resizeclient(Client *c, int x, int y, int w, int h);
@@ -217,6 +222,7 @@ static void unmanage(Client *c, int destroyed);
 static void unmapnotify(XEvent *e);
 static void updatebarpos(Monitor *m);
 static void updatebars(void);
+static void updatebuiltinstatus(void);
 static void updateclientlist(void);
 static int updategeom(void);
 static void updatenumlockmask(void);
@@ -269,6 +275,13 @@ static Window root, wmcheckwin;
 
 /* configuration, allows nested code to access above variables */
 #include "config.h"
+
+#ifndef STATUS_INTERVAL
+#define STATUS_INTERVAL         5
+#endif
+#ifndef STATUS_DATEFMT
+#define STATUS_DATEFMT          "%a %d %b %H:%M"
+#endif
 
 /* compile-time check if all tags fit into an unsigned int bit array. */
 struct NumTags { char limitexceeded[LENGTH(tags) > 31 ? -1 : 1]; };
@@ -1261,6 +1274,60 @@ quit(const Arg *arg)
 	running = 0;
 }
 
+int
+readbatterycapacity(void)
+{
+	static char path[PATH_MAX];
+	char typepath[PATH_MAX], type[16];
+	DIR *dir;
+	FILE *fp;
+	int capacity = -1;
+	struct dirent *entry;
+
+	if (path[0]) {
+		if ((fp = fopen(path, "r"))) {
+			if (fscanf(fp, "%d", &capacity) != 1)
+				capacity = -1;
+			fclose(fp);
+			return capacity;
+		}
+		path[0] = '\0';
+	}
+
+	if (!(dir = opendir("/sys/class/power_supply")))
+		return -1;
+
+	while ((entry = readdir(dir))) {
+		if (snprintf(typepath, sizeof typepath, "/sys/class/power_supply/%s/type",
+		    entry->d_name) >= (int)sizeof typepath)
+			continue;
+		if ((fp = fopen(typepath, "r"))) {
+			if (!fgets(type, sizeof type, fp) || strncmp(type, "Battery", 7)) {
+				fclose(fp);
+				continue;
+			}
+			fclose(fp);
+		} else if (strncmp(entry->d_name, "BAT", 3)) {
+			continue;
+		}
+		if (snprintf(path, sizeof path, "/sys/class/power_supply/%s/capacity",
+		    entry->d_name) >= (int)sizeof path) {
+			path[0] = '\0';
+			continue;
+		}
+		if ((fp = fopen(path, "r"))) {
+			if (fscanf(fp, "%d", &capacity) != 1)
+				capacity = -1;
+			fclose(fp);
+			break;
+		}
+		path[0] = '\0';
+	}
+	closedir(dir);
+
+	return capacity;
+}
+
 Monitor *
 recttomon(int x, int y, int w, int h)
 {
@@ -1382,12 +1449,36 @@ restack(Monitor *m)
 void
 run(void)
 {
+	fd_set fds;
 	XEvent ev;
+	int xfd;
+	time_t nextstatus = 0, now;
+	struct timeval tv;
+
 	/* main event loop */
 	XSync(dpy, False);
-	while (running && !XNextEvent(dpy, &ev))
-		if (handler[ev.type])
-			handler[ev.type](&ev); /* call handler */
+	xfd = ConnectionNumber(dpy);
+	while (running) {
+		while (XPending(dpy)) {
+			XNextEvent(dpy, &ev);
+			if (handler[ev.type])
+				handler[ev.type](&ev); /* call handler */
+		}
+
+		now = time(NULL);
+		if (now >= nextstatus) {
+			updatebuiltinstatus();
+			nextstatus = now + STATUS_INTERVAL;
+		}
+
+		FD_ZERO(&fds);
+		FD_SET(xfd, &fds);
+		now = time(NULL);
+		tv.tv_sec = MAX(1, nextstatus - now);
+		tv.tv_usec = 0;
+		if (select(xfd + 1, &fds, NULL, NULL, &tv) < 0 && errno != EINTR)
+			die("dwm: select failed:");
+	}
 }
 
 void
@@ -1589,7 +1680,7 @@ setup(void)
 		scheme[i] = drw_scm_create(drw, colors[i], 3);
 	/* init bars */
 	updatebars();
-	updatestatus();
+	updatebuiltinstatus();
 	/* supporting window for NetWMCheck */
 	wmcheckwin = XCreateSimpleWindow(dpy, root, 0, 0, 1, 1, 0, 0, 0);
 	XChangeProperty(dpy, wmcheckwin, netatom[NetWMCheck], XA_WINDOW, 32,
@@ -1835,6 +1926,31 @@ updatebars(void)
 		XMapRaised(dpy, m->barwin);
 		XSetClassHint(dpy, m->barwin, &ch);
 	}
+}
+
+void
+updatebuiltinstatus(void)
+{
+	char date[64];
+	char status[sizeof stext];
+	int capacity;
+	struct tm *tm;
+	time_t now;
+
+	now = time(NULL);
+	tm = now == (time_t)-1 ? NULL : localtime(&now);
+	if (!tm || !strftime(date, sizeof date, STATUS_DATEFMT, tm))
+		snprintf(date, sizeof date, "--:--");
+
+	capacity = readbatterycapacity();
+	if (capacity >= 0)
+		snprintf(status, sizeof status, "BAT %d%% | %s", capacity, date);
+	else
+		snprintf(status, sizeof status, "BAT N/A | %s", date);
+	if (!strcmp(stext, status))
+		return;
+	strcpy(stext, status);
+	drawbar(selmon);
 }
 
 void
